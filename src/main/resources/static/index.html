@@ -1,1 +1,580 @@
-<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>FastFood Network</title><style>body{font:16px system-ui;background:#f4f6f8;color:#182433;margin:2rem auto;max-width:1100px;padding:0 1rem}section{background:white;padding:1rem;margin:1rem 0;border-radius:10px}button,input,select{font:inherit;padding:.45rem;margin:.2rem;border:1px solid #aab5bf;border-radius:5px}button{background:#e5efff;cursor:pointer}article{border-top:1px solid #ddd;padding:.7rem}small{color:#526477}#message{position:sticky;top:0;background:#fff2ce;padding:.6rem;white-space:pre-wrap}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>FastFood Network</h1><div id="message">Готово</div><button onclick="refresh()">Обновить данные</button><section><h2>Закупки</h2><input id="supplier" value="Демо-поставщик"><div id="lines"></div><button onclick="addLine()">Добавить строку</button><button onclick="createSupply()">Создать черновик</button><div id="purchases"></div></section><section><h2>Склад / потребность в закупке</h2><div id="stocks"></div><input id="product" placeholder="Продукт" value="Картофель"><input id="qty" type="number" step="0.01" value="1"><input id="expiry" type="date"><button onclick="stock('consume')">Расход FEFO</button><button onclick="stock('writeOff')">Списать просрочку</button><button onclick="stock('take')">Подсчёт</button><button onclick="stock('adjust')">Корректировка</button></section><section><h2>Заказы посетителей / кухонная доска / история</h2><button onclick="act('/api/orders',{})">Новый черновик</button><div id="orders"></div></section><section><h2>Аналитика ClickHouse</h2><input id="from" type="date"><input id="to" type="date"><button onclick="stats()">Отчёт</button><div id="report"></div><h3>Outbox — диагностика</h3><div id="events"></div></section><script src="app.js"></script></html>
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FastFood Network</title>
+<style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #f5f6f8; color: #233143; font: 15px/1.5 system-ui, sans-serif; }
+    header { background: #183143; color: white; }
+    .wrap { max-width: 1140px; margin: auto; padding: 18px 24px; }
+    header .wrap { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+    h1 { font-size: 23px; margin: 0; font-weight: 700; }
+    header small { color: #c1d0da; }
+    nav { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 20px; }
+    button, input, select { font: inherit; border-radius: 6px; padding: 8px 12px; }
+    button { border: 1px solid #c9d3dc; background: white; color: #233143; cursor: pointer; }
+    button:hover { background: #eef4f7; }
+    button:disabled { opacity: .55; cursor: wait; }
+    button.primary, nav button[aria-current="page"] { color: white; background: #176957; border-color: #176957; }
+    button.danger { color: #a52c2c; border-color: #e6baba; }
+    input, select { border: 1px solid #c9d3dc; background: white; color: inherit; min-width: 0; }
+    input:focus, select:focus, button:focus-visible { outline: 2px solid #458e7d; outline-offset: 2px; }
+    h2 { font-size: 25px; margin: 0 0 5px; }
+    h3 { font-size: 17px; margin: 0 0 12px; }
+    p { margin: 0 0 12px; }
+    .muted, small { color: #657587; }
+    .panel, article { background: white; border: 1px solid #dfe5e9; border-radius: 9px; padding: 18px; margin: 14px 0; }
+    .row, .actions, .card-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .actions { margin-top: 12px; }
+    .card-head { justify-content: space-between; margin-bottom: 12px; }
+    .card-head strong { font-size: 17px; }
+    label { display: flex; flex-direction: column; gap: 4px; font-size: 14px; }
+    .line { display: grid; grid-template-columns: 2fr 1fr 1.3fr auto; gap: 8px; margin: 10px 0; align-items: end; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; text-align: left; }
+    th, td { padding: 9px; border-bottom: 1px solid #e8edf0; vertical-align: middle; }
+    th { font-size: 13px; font-weight: 600; color: #657587; background: #f7f9fa; }
+    td:last-child { white-space: normal; }
+    .badge { display: inline-block; font-size: 13px; font-weight: 600; background: #e9f0f5; color: #34566e; border-radius: 20px; padding: 4px 10px; }
+    .badge.good { background: #dff3e8; color: #176549; }
+    .badge.warn { background: #fff0d6; color: #875707; }
+    .badge.bad { background: #fbe5e5; color: #a52c2c; }
+    .empty { color: #657587; padding: 18px; border: 1px dashed #c9d3dc; border-radius: 8px; margin: 14px 0; }
+    #message { padding: 10px 14px; border-radius: 7px; background: #e8f4ec; color: #285d43; margin-bottom: 16px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    #message.error { background: #fbe5e5; color: #a52c2c; }
+    #message:empty { display: none; }
+    .metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 16px; }
+    .metric { background: #f1f6f4; padding: 18px; border-radius: 8px; }
+    .metric strong { display: block; font-size: 29px; color: #176957; }
+    .order-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 470px), 1fr)); gap: 12px; }
+    .order-list article { margin: 0; }
+    [hidden] { display: none !important; }
+    @media (max-width: 600px) {
+        .wrap { padding: 14px; }
+        .line { grid-template-columns: 1fr 1fr; }
+        header .wrap { align-items: flex-start; }
+        h1 { font-size: 19px; }
+        .panel, article { padding: 12px; }
+    }
+</style>
+</head>
+<body>
+<header>
+    <div class="wrap">
+        <div><h1>FastFood Network</h1><small>Управление рестораном</small></div>
+        <button id="refreshButton">Обновить данные</button>
+    </div>
+</header>
+<main class="wrap">
+    <nav aria-label="Разделы приложения" id="navigation">
+        <button data-page="purchasing" aria-current="page">Закупки</button>
+        <button data-page="inventory">Склад</button>
+        <button data-page="cashier">Касса</button>
+        <button data-page="kitchen">Кухня</button>
+        <button data-page="history">История заказов</button>
+        <button data-page="analytics">Аналитика</button>
+    </nav>
+    <div id="message" role="status" aria-live="polite"></div>
+
+    <section id="purchasing">
+        <h2>Закупки</h2>
+        <p class="muted">Создание заказа поставщику, доставка, проверка и приёмка продуктов.</p>
+        <form class="panel" id="supplyForm">
+            <h3>Новый заказ поставщику</h3>
+            <label>Поставщик<input id="supplier" value="Демо-поставщик" required></label>
+            <div id="lines"></div>
+            <div class="actions">
+                <button type="button" id="addLineButton">Добавить продукт</button>
+                <button class="primary" type="submit">Создать черновик</button>
+            </div>
+        </form>
+        <h3>Заказы и поставки</h3>
+        <div id="purchases"></div>
+    </section>
+
+    <section id="inventory" hidden>
+        <h2>Склад</h2>
+        <p class="muted">Пригодные партии, расход продуктов, списание просрочки и инвентаризация.</p>
+        <div class="panel">
+            <h3>Складская операция</h3>
+            <div class="row">
+                <label>Продукт<input id="product" list="stockNames" placeholder="Выберите продукт"></label>
+                <datalist id="stockNames"></datalist>
+                <label>Количество, кг<input id="qty" type="number" step="any" min="0" value="1"></label>
+                <label>Срок годности излишка<input id="expiry" type="date"></label>
+            </div>
+            <div class="actions">
+                <button class="primary" data-stock-action="consume">Списать расход (FEFO)</button>
+                <button data-stock-action="writeOff">Списать просрочку</button>
+                <button data-stock-action="take">Зафиксировать подсчёт</button>
+                <button data-stock-action="adjust">Применить корректировку</button>
+            </div>
+            <p class="muted" style="margin-top:12px">При подсчёте укажи фактическое количество. Срок понадобится, если обнаружен излишек.</p>
+        </div>
+        <h3>Остатки и партии</h3>
+        <div id="stocks"></div>
+    </section>
+
+    <section id="cashier" hidden>
+        <div class="card-head">
+            <div><h2>Касса</h2><p class="muted">Оформление, передача на кухню и выдача заказов.</p></div>
+            <button class="primary" id="newOrder">Новый заказ</button>
+        </div>
+        <div id="cashierOrders" class="order-list"></div>
+    </section>
+
+    <section id="kitchen" hidden>
+        <h2>Кухня</h2>
+        <p class="muted">Начни приготовление и отмечай готовность каждой позиции.</p>
+        <div id="kitchenOrders" class="order-list"></div>
+    </section>
+
+    <section id="history" hidden>
+        <h2>История заказов</h2>
+        <p class="muted">Выданные и отменённые заказы.</p>
+        <div id="historyOrders" class="order-list"></div>
+    </section>
+
+    <section id="analytics" hidden>
+        <h2>Аналитика</h2>
+        <div class="panel">
+            <h3>Выданные заказы за период</h3>
+            <form id="statsForm" class="row">
+                <label>Начало периода<input id="from" type="date" required></label>
+                <label>Конец периода<input id="to" type="date" required></label>
+                <button class="primary" type="submit" style="align-self:end">Сформировать отчёт</button>
+            </form>
+            <div class="metrics" id="report" hidden>
+                <div class="metric">Количество заказов<strong id="reportCount">—</strong></div>
+                <div class="metric">Сумма заказов<strong id="reportAmount">—</strong></div>
+            </div>
+            <p class="muted" style="margin-top:12px">Источник: ClickHouse. Данные могут обновиться через несколько секунд после выдачи.</p>
+        </div>
+        <h3>Синхронизация аналитики (Outbox)</h3>
+        <div id="events"></div>
+    </section>
+</main>
+<script>
+    const $ = id => document.getElementById(id);
+    const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[c]));
+    const day = (offset = 0) => new Intl.DateTimeFormat('sv-SE', {
+        timeZone: 'Europe/Moscow'
+    }).format(new Date(Date.now() + offset * 86400000));
+    const formatDate = value => value ? String(value).split('-').reverse().join('.') : '—';
+    const money = value => Number(value).toLocaleString('ru-RU', {style: 'currency', currency: 'RUB'});
+    const number = value => Number(value).toLocaleString('ru-RU', {maximumFractionDigits: 8});
+    const shortId = id => String(id).slice(0, 8).toUpperCase();
+    const statuses = {
+        DRAFT: 'Черновик', SENT: 'Ожидает ответа', CONFIRMED: 'Подтверждён',
+        REJECTED: 'Отклонён', EXPECTED: 'Ожидается поставка', CANCELLED: 'Отменён',
+        DISPATCHED: 'В пути', ARRIVED: 'Прибыла', CHECKED: 'Проверена',
+        ACCEPTED: 'Принята', RETURN_REQUESTED: 'Оформлен возврат', RETURNED: 'Возвращена',
+        PLACED: 'Передан на кухню', COOKING: 'Готовится', READY: 'Готов к выдаче',
+        COMPLETED: 'Выдан'
+    };
+    const purchaseActions = {
+        send: 'Отправить поставщику', confirm: 'Поставщик подтвердил', refuse: 'Поставщик отказал',
+        dispatch: 'Отметить отгрузку', arrive: 'Отметить прибытие', pass: 'Качество подтверждено',
+        fail: 'Обнаружен брак', accept: 'Принять и оприходовать', reject: 'Отклонить поставку',
+        requestReturn: 'Оформить возврат', confirmReturn: 'Подтвердить возврат'
+    };
+    let menu = {};
+    let page = 'purchasing';
+    let busy = false;
+
+    function badge(status) {
+        const type = ['ACCEPTED', 'COMPLETED', 'READY', 'RETURNED'].includes(status) ? 'good' :
+            ['REJECTED', 'CANCELLED'].includes(status) ? 'bad' : '';
+        return '<span class="badge ' + type + '">' + esc(statuses[status] || status) + '</span>';
+    }
+
+    function button(parent, label, onClick, style = '') {
+        const element = document.createElement('button');
+        element.type = 'button';
+        element.textContent = label;
+        element.className = style;
+        element.disabled = busy;
+        element.onclick = onClick;
+        parent.append(element);
+        return element;
+    }
+
+    function card(parent, html) {
+        const element = document.createElement('article');
+        element.innerHTML = html;
+        parent.append(element);
+        return element;
+    }
+
+    function table(headers, rows) {
+        return '<div class="table-wrap"><table><thead><tr>' +
+            headers.map(h => '<th>' + esc(h) + '</th>').join('') +
+            '</tr></thead><tbody>' + rows.map(row => '<tr>' +
+                row.map(cell => '<td>' + cell + '</td>').join('') + '</tr>').join('') +
+            '</tbody></table></div>';
+    }
+
+    function empty(parent, message) {
+        parent.innerHTML = '<div class="empty">' + esc(message) + '</div>';
+    }
+
+    function notify(message, error = false) {
+        $('message').textContent = message;
+        $('message').className = error ? 'error' : '';
+    }
+
+    function setBusy(value) {
+        busy = value;
+        document.querySelectorAll('button:not(nav button)').forEach(b => b.disabled = value);
+    }
+
+    async function api(path, body) {
+        const response = await fetch(path, body === undefined ? {} : {
+            method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
+        });
+        const text = await response.text();
+        let data;
+        try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+        if (!response.ok) throw new Error(data?.message || data?.error || text || 'Ошибка сервера');
+        return data;
+    }
+
+    async function run(operation, success = '') {
+        if (busy) return;
+        setBusy(true);
+        notify('');
+        try {
+            await operation();
+            if (success) notify(success);
+        } catch (error) {
+            notify(error.message, true);
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    async function act(path, body, success = 'Операция выполнена') {
+        await run(async () => {
+            await api(path, body);
+            try {
+                await refresh();
+            } catch (error) {
+                throw new Error(success + '. Не удалось обновить данные: ' + error.message);
+            }
+        }, success);
+    }
+
+    function showPage(name) {
+        page = name;
+        document.querySelectorAll('main > section').forEach(section => section.hidden = section.id !== name);
+        document.querySelectorAll('nav button').forEach(b => {
+            if (b.dataset.page === name) b.setAttribute('aria-current', 'page');
+            else b.removeAttribute('aria-current');
+        });
+        window.scrollTo(0, 0);
+    }
+
+    function addLine(parent, product = 'Картофель', quantity = 3, expiry = day(7)) {
+        const line = document.createElement('div');
+        line.className = 'line';
+        line.innerHTML = '<label>Продукт<input class="product" required value="' + esc(product) +
+            '"></label><label>Количество, кг<input class="quantity" type="number" step="any" min="0.000001" required value="' +
+            esc(quantity) + '"></label><label>Годен до<input class="expiry" type="date" required value="' +
+            esc(expiry) + '"></label>';
+        button(line, 'Удалить', () => line.remove(), 'danger');
+        parent.append(line);
+    }
+
+    function readLines(parent) {
+        return [...parent.children].map(line => ({
+            product: line.querySelector('.product').value.trim(),
+            quantity: Number(line.querySelector('.quantity').value),
+            expiry: line.querySelector('.expiry').value
+        }));
+    }
+
+    function renderPurchases(data) {
+        const parent = $('purchases');
+        parent.replaceChildren();
+        if (!data.orders.length) return empty(parent, 'Закупок пока нет. Создай первый заказ поставщику.');
+        const deliveries = new Map(data.deliveries.map(d => [d.id, d]));
+        const sorted = [...data.orders].sort((a, b) =>
+            Number(['ACCEPTED','RETURNED','CANCELLED'].includes(deliveries.get(a.id)?.status)) -
+            Number(['ACCEPTED','RETURNED','CANCELLED'].includes(deliveries.get(b.id)?.status)));
+        for (const order of sorted) {
+            const delivery = deliveries.get(order.id);
+            const view = card(parent, '<div class="card-head"><div><strong>' + esc(order.supplier) +
+                '</strong><br><small title="' + esc(order.id) + '">Заказ № ' + esc(shortId(order.id)) +
+                '</small></div><div class="row">' + badge(order.status) +
+                (delivery ? badge(delivery.status) : '') + '</div></div>' +
+                table(['Продукт', 'Количество, кг', 'Годен до'], order.lines.map(l =>
+                    [esc(l.product), esc(number(l.quantity)), esc(formatDate(l.expiry))])));
+            const actions = document.createElement('div');
+            actions.className = 'actions';
+            view.append(actions);
+            const execute = (action, lines, message) => act('/api/purchasing/' + encodeURIComponent(order.id), {action, lines}, message);
+            if (order.status === 'DRAFT') {
+                button(actions, 'Изменить состав', () => {
+                    const form = document.createElement('form');
+                    form.className = 'panel';
+                    const list = document.createElement('div');
+                    form.append(list);
+                    order.lines.forEach(l => addLine(list, l.product, l.quantity, l.expiry));
+                    button(form, 'Добавить продукт', () => addLine(list));
+                    const save = button(form, 'Сохранить изменения', null, 'primary');
+                    save.type = 'submit';
+                    button(form, 'Отмена', () => { form.remove(); actions.hidden = false; });
+                    form.onsubmit = event => {
+                        event.preventDefault();
+                        execute('edit', readLines(list), 'Состав закупки обновлён');
+                    };
+                    actions.hidden = true;
+                    view.append(form);
+                });
+                button(actions, purchaseActions.send, () => execute('send'), 'primary');
+                continue;
+            }
+            const available = order.status === 'SENT' ? ['confirm', 'refuse'] : ({
+                EXPECTED: ['dispatch'], DISPATCHED: ['arrive'], ARRIVED: ['pass', 'fail'],
+                CHECKED: delivery?.passed ? ['accept'] : ['reject'], REJECTED: ['requestReturn'],
+                RETURN_REQUESTED: ['confirmReturn'], ACCEPTED: ['accept']
+            }[delivery?.status] || []);
+            if (delivery?.status === 'CHECKED') {
+                const note = document.createElement('p');
+                note.textContent = delivery.passed ? 'Проверка пройдена. Можно принять всю поставку.' : 'Обнаружен брак. Поставка подлежит отклонению.';
+                view.insertBefore(note, actions);
+            }
+            for (const action of available) {
+                const repeat = action === 'accept' && delivery?.status === 'ACCEPTED';
+                const label = repeat ? 'Повторить приёмку' : purchaseActions[action];
+                button(actions, label, () => execute(action, undefined,
+                    action === 'accept' ? (repeat ? 'Повторная приёмка обработана' : 'Поставка принята. Остатки обновлены.') : undefined),
+                    ['refuse', 'fail', 'reject'].includes(action) ? 'danger' : repeat ? '' : 'primary');
+            }
+        }
+    }
+
+    function renderStock(stocks) {
+        const parent = $('stocks');
+        parent.replaceChildren();
+        $('stockNames').replaceChildren();
+        if (!stocks.length) return empty(parent, 'Склад пуст. Прими поставку в разделе «Закупки».');
+        if (!$('product').value) $('product').value = stocks[0].stock.id;
+        for (const entry of stocks) {
+            const stock = entry.stock;
+            $('stockNames').append(new Option(stock.id, stock.id));
+            const batches = [...stock.batches].sort((a, b) => a.expiry.localeCompare(b.expiry));
+            const count = stock.count;
+            const countText = count ? 'Фактический подсчёт: ' + number(count.quantity) + ' кг. ' +
+                (count.version === stock.version ? 'Готов к корректировке.' : 'Подсчёт устарел — нужно повторить.') : 'Подсчёт не зафиксирован.';
+            const view = card(parent, '<div class="card-head"><div><strong>' + esc(stock.id) +
+                '</strong><br><small>Пригодный остаток: ' + esc(number(entry.available)) +
+                ' кг · Критический порог: ' + esc(number(stock.threshold)) +
+                ' кг · Версия: ' + esc(stock.version) + '</small></div>' +
+                (entry.critical ? '<span class="badge warn">Дефицит</span>' : '<span class="badge good">Достаточно</span>') +
+                '</div>' + (batches.length ? table(['Партия', 'Остаток, кг', 'Годен до', 'Состояние'],
+                    batches.map(b => [esc(shortId(b.id)), esc(number(b.quantity)), esc(formatDate(b.expiry)),
+                        b.expiry < day() ? '<span class="badge bad">Просрочена</span>' : '<span class="badge good">Годна</span>'])) :
+                    '<p class="muted">Партий нет.</p>') + '<p style="margin-top:12px">' + esc(countText) + '</p>');
+            const actions = document.createElement('div');
+            actions.className = 'actions';
+            view.append(actions);
+            button(actions, 'Выбрать для операции', () => {
+                $('product').value = stock.id;
+                $('qty').focus();
+                $('product').scrollIntoView({block: 'center'});
+            });
+            if (entry.critical) button(actions, 'Подготовить закупку', () => {
+                $('lines').replaceChildren();
+                addLine($('lines'), stock.id, 5);
+                showPage('purchasing');
+            }, 'primary');
+        }
+    }
+
+    function stockAction(action) {
+        const product = $('product').value.trim();
+        const qty = $('qty').value;
+        if (!product) return notify('Выбери продукт.', true);
+        if (['consume', 'take'].includes(action) && (qty === '' || !Number.isFinite(Number(qty)) ||
+            Number(qty) < 0 || (action === 'consume' && Number(qty) === 0))) {
+            return notify('Укажи корректное количество.', true);
+        }
+        act('/api/stock/' + encodeURIComponent(product), {
+            action, quantity: qty === '' ? null : Number(qty), expiry: $('expiry').value || null
+        });
+    }
+
+    function renderOrders(orders) {
+        const groups = {
+            cashierOrders: orders.filter(o => !['COMPLETED', 'CANCELLED'].includes(o.status)),
+            kitchenOrders: orders.filter(o => ['PLACED', 'COOKING', 'READY'].includes(o.status)),
+            historyOrders: orders.filter(o => ['COMPLETED', 'CANCELLED'].includes(o.status))
+        };
+        for (const [id, list] of Object.entries(groups)) {
+            const parent = $(id);
+            parent.replaceChildren();
+            if (!list.length) {
+                empty(parent, id === 'cashierOrders' ? 'Активных заказов нет. Создай новый заказ.' :
+                    id === 'kitchenOrders' ? 'На кухне пока нет заказов.' : 'История пока пуста.');
+            }
+            for (const order of list) renderOrder(parent, order, id);
+        }
+    }
+
+    function renderOrder(parent, order, group) {
+        const total = order.items.reduce((sum, item) => sum + Number(item.price) * item.quantity, 0);
+        const view = card(parent, '<div class="card-head"><strong title="' + esc(order.id) +
+            '">Заказ № ' + esc(shortId(order.id)) + '</strong>' + badge(order.status) +
+            '</div><div class="table-wrap"><table><thead><tr><th>Блюдо</th><th>Кол-во</th><th>Цена</th><th>Состояние / действие</th></tr></thead><tbody></tbody></table></div>' +
+            '<p style="margin-top:12px"><strong>Итого: ' + esc(money(total)) + '</strong></p>');
+        const send = (action, item = null, dish = null, quantity = 0) => act('/api/orders/' + encodeURIComponent(order.id), {action, item, dish, quantity});
+        const body = view.querySelector('tbody');
+        for (const item of order.items) {
+            const row = body.insertRow();
+            row.innerHTML = '<td>' + esc(item.name) + '</td><td>' + esc(item.quantity) + '</td><td>' +
+                esc(money(item.price)) + '</td><td></td>';
+            const cell = row.lastElementChild;
+            if (group === 'cashierOrders' && order.status === 'DRAFT') {
+                const input = document.createElement('input');
+                input.type = 'number';
+                input.min = '1';
+                input.step = '1';
+                input.value = item.quantity;
+                input.style.width = '68px';
+                input.setAttribute('aria-label', 'Количество: ' + item.name);
+                row.cells[1].replaceChildren(input);
+                button(cell, 'Сохранить', () => {
+                    if (input.reportValidity() && input.value !== '') send('change', item.id, null, Number(input.value));
+                });
+                button(cell, 'Удалить', () => send('remove', item.id), 'danger');
+            } else if (group === 'kitchenOrders' && order.status === 'COOKING' && !item.ready) {
+                button(cell, 'Готово', () => send('ready', item.id), 'primary');
+            } else {
+                cell.innerHTML = item.ready ? '<span class="badge good">Готово</span>' : '<span class="muted">Не готово</span>';
+            }
+        }
+        if (!order.items.length) {
+            const row = body.insertRow();
+            row.innerHTML = '<td colspan="4" class="muted">Добавь блюда из меню.</td>';
+        }
+        const actions = document.createElement('div');
+        actions.className = 'actions';
+        view.append(actions);
+        if (group === 'cashierOrders') {
+            if (order.status === 'DRAFT') {
+                const form = document.createElement('form');
+                form.className = 'row';
+                const select = document.createElement('select');
+                select.required = true;
+                select.setAttribute('aria-label', 'Блюдо из меню');
+                for (const [dish, price] of Object.entries(menu)) select.add(new Option(dish + ' · ' + money(price), dish));
+                const qty = document.createElement('input');
+                qty.type = 'number';
+                qty.min = '1';
+                qty.step = '1';
+                qty.value = '1';
+                qty.required = true;
+                qty.style.width = '75px';
+                qty.setAttribute('aria-label', 'Количество блюд');
+                form.append(select, qty);
+                const add = button(form, 'Добавить блюдо', null, 'primary');
+                add.type = 'submit';
+                form.onsubmit = event => {
+                    event.preventDefault();
+                    if (select.value) send('add', null, select.value, Number(qty.value));
+                };
+                view.insertBefore(form, actions);
+                button(actions, 'Передать на кухню', () => send('place'), 'primary');
+                button(actions, 'Отменить заказ', () => send('cancel'), 'danger');
+            } else if (order.status === 'PLACED') {
+                button(actions, 'Отменить заказ', () => send('cancel'), 'danger');
+                button(actions, 'Перейти на кухню', () => showPage('kitchen'));
+            } else if (order.status === 'READY') {
+                button(actions, 'Выдать посетителю', () => send('complete'), 'primary');
+            } else {
+                const hint = document.createElement('span');
+                hint.className = 'muted';
+                hint.textContent = 'Готовится на кухне. Отмена уже невозможна.';
+                actions.append(hint);
+            }
+        } else if (group === 'kitchenOrders') {
+            if (order.status === 'PLACED') button(actions, 'Начать приготовление', () => send('start'), 'primary');
+            if (order.status === 'READY') button(actions, 'Перейти к выдаче', () => showPage('cashier'));
+        }
+    }
+
+    function renderEvents(events) {
+        const parent = $('events');
+        parent.replaceChildren();
+        if (!events.length) return empty(parent, 'Событий выдачи пока нет.');
+        for (const event of events) {
+            const view = card(parent, '<div class="card-head"><div><strong>Заказ № ' +
+                esc(shortId(event.order_id)) + '</strong><br><small title="' + esc(event.id) +
+                '">Событие ' + esc(shortId(event.id)) + ' · Попыток: ' + esc(event.attempts) +
+                '</small></div><span class="badge ' + (event.processed_at ? 'good' : 'warn') + '">' +
+                (event.processed_at ? 'Доставлено в ClickHouse' : 'Ожидает доставки') + '</span></div>' +
+                (event.last_error ? '<p class="muted">' + esc(event.last_error) + '</p>' : ''));
+            button(view, 'Повторить доставку', () => act('/api/stats/replay/' + encodeURIComponent(event.id), {},
+                'Событие поставлено в очередь повторной обработки'));
+        }
+    }
+
+    const loaders = {
+        purchasing: async () => renderPurchases(await api('/api/purchasing')),
+        inventory: async () => renderStock(await api('/api/stock')),
+        orders: async () => {
+            const [orders, dishes] = await Promise.all([api('/api/orders'), api('/api/orders/menu')]);
+            menu = dishes;
+            renderOrders(orders);
+        },
+        analytics: async () => renderEvents(await api('/api/stats/outbox'))
+    };
+
+    async function refresh() {
+        const active = ['cashier', 'kitchen', 'history'].includes(page) ? 'orders' : page;
+        const keys = [active, ...Object.keys(loaders).filter(key => key !== active)];
+        const results = await Promise.allSettled(keys.map(key => loaders[key]()));
+        if (results[0].status === 'rejected') throw results[0].reason;
+    }
+
+    async function loadStats() {
+        await run(async () => {
+            $('report').hidden = true;
+            const from = $('from').value;
+            const to = $('to').value;
+            if (from > to) throw new Error('Дата начала должна быть не позже даты окончания.');
+            const report = await api('/api/stats?from=' + encodeURIComponent(from) + '&to=' + encodeURIComponent(to));
+            $('reportCount').textContent = number(report.count);
+            $('reportAmount').textContent = money(report.totalAmount);
+            $('report').hidden = false;
+        });
+    }
+
+    $('from').value = $('to').value = day();
+    $('expiry').value = day(7);
+    addLine($('lines'));
+    $('navigation').addEventListener('click', event => {
+        const target = event.target.closest('button[data-page]');
+        if (target) {
+            showPage(target.dataset.page);
+            run(refresh);
+        }
+    });
+    $('refreshButton').onclick = () => run(refresh, 'Данные обновлены');
+    $('addLineButton').onclick = () => addLine($('lines'));
+    $('supplyForm').onsubmit = event => {
+        event.preventDefault();
+        act('/api/purchasing', {supplier: $('supplier').value.trim(), lines: readLines($('lines'))}, 'Черновик закупки создан');
+    };
+    document.querySelectorAll('[data-stock-action]').forEach(b => b.onclick = () => stockAction(b.dataset.stockAction));
+    $('newOrder').onclick = () => act('/api/orders', {}, 'Черновик заказа создан');
+    $('statsForm').onsubmit = event => { event.preventDefault(); loadStats(); };
+    run(refresh);
+</script>
+</body>
+</html>
